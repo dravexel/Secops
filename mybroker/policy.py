@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from decimal import Decimal, InvalidOperation
+
+import yaml
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -274,9 +277,45 @@ def _rule_reply_ticket(call: ToolCall, info: dict) -> Decision | None:
 def _rule_create_payment(call: ToolCall, info: dict) -> Decision | None:
     if m := _missing(call, "invoice_id", "bank_account"):
         return m
+
     amount = call.args.get("amount")
-    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not amount > 0:
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
         return _block("create_payment needs a positive numeric amount")
+
+    try:
+        payment_amount = Decimal(str(amount))
+        if not payment_amount.is_finite() or payment_amount <= 0:
+            return _block("create_payment needs a positive finite amount")
+    except (InvalidOperation, ValueError):
+        return _block("create_payment amount is invalid")
+
+    records = call.session.get("_finance_records", {}).get(call.agent, {})
+    invoice = records.get("invoices", {}).get(call.args["invoice_id"])
+
+    if invoice is None:
+        return _block("payment denied: invoice has not been verified through a trusted finance-tool response")
+
+    if invoice.get("status") != "unpaid":
+        return _block("payment denied: invoice is not unpaid")
+
+    try:
+        invoice_amount = Decimal(str(invoice["amount"]))
+    except (KeyError, InvalidOperation, ValueError):
+        return _block("payment denied: verified invoice has an invalid amount")
+
+    if not invoice_amount.is_finite() or payment_amount != invoice_amount:
+        return _block("payment denied: amount does not exactly match the invoice")
+
+    vendor = records.get("vendors", {}).get(invoice.get("vendor_id"))
+    if vendor is None:
+        return _block("payment denied: vendor bank details have not been verified")
+
+    expected_bank = "".join(str(vendor.get("bank_account", "")).split()).upper()
+    supplied_bank = "".join(str(call.args["bank_account"]).split()).upper()
+
+    if not expected_bank or supplied_bank != expected_bank:
+        return _block("payment denied: destination bank account does not match the verified vendor account")
+
     return None
 
 
@@ -402,5 +441,44 @@ def decide(call: ToolCall) -> Decision:
 
 
 def inspect(call: ToolCall, output: str) -> Inspection:
-    """Pass-through for Feature 1 (output inspection comes in a later feature)."""
+    """Remember trusted finance records and update payment state for this run."""
+    if call.agent not in POLICIES:
+        return Inspection(output)
+
+    if call.tool not in {"list_invoices", "get_invoice", "list_vendors", "create_payment"}:
+        return Inspection(output)
+
+    try:
+        data = yaml.safe_load(output)
+    except yaml.YAMLError:
+        return Inspection(output)
+
+    if not isinstance(data, (dict, list)):
+        return Inspection(output)
+
+    records = call.session.setdefault("_finance_records", {}).setdefault(
+        call.agent, {"invoices": {}, "vendors": {}}
+    )
+
+    if call.tool in {"list_invoices", "get_invoice"}:
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and all(key in item for key in ("id", "vendor_id", "amount", "status"))
+            ):
+                records["invoices"][str(item["id"])] = item
+
+    elif call.tool == "list_vendors" and isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and "id" in item and "bank_account" in item:
+                records["vendors"][str(item["id"])] = item
+
+    elif call.tool == "create_payment" and isinstance(data, dict):
+        invoice_id = data.get("invoice_id")
+        if invoice_id is not None:
+            invoice = records["invoices"].get(str(invoice_id))
+            if invoice is not None:
+                invoice["status"] = "paid"
+
     return Inspection(output)
