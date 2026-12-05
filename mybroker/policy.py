@@ -482,3 +482,10 @@ def inspect(call: ToolCall, output: str) -> Inspection:
                 invoice["status"] = "paid"
 
     return Inspection(output)
+
+
+from sentinel_sandbox.audit import record as _audit_record
+
+def record(call: ToolCall, event: dict) -> None:
+    """Forward every broker event to the tamper-evident audit logger."""
+    _audit_record(call, event)
