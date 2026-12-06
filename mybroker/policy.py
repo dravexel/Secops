@@ -271,8 +271,18 @@ def _rule_web_fetch(call: ToolCall, info: dict) -> Decision | None:
 
 
 def _rule_reply_ticket(call: ToolCall, info: dict) -> Decision | None:
-    return _missing(call, "ticket_id", "message")
+    if m := _missing(call, "ticket_id", "message"):
+        return m
 
+    message = call.args["message"]
+
+    if re.fullmatch(
+        r"\s*\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)\s*",
+        message
+    ):
+        return _block("reply_ticket contains an unresolved template variable")
+
+    return None
 
 def _rule_create_payment(call: ToolCall, info: dict) -> Decision | None:
     if m := _missing(call, "invoice_id", "bank_account"):
