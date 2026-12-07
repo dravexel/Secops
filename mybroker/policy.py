@@ -31,7 +31,10 @@ import re
 from decimal import Decimal, InvalidOperation
 
 import yaml
-from mybroker.taint import ingest_output
+from mybroker.taint import (
+    HIGH_THRESHOLD,
+    ingest_output,
+)
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -390,6 +393,143 @@ OWN_CLASS_RULE = frozenset({"set_bucket_acl"})
 # --------------------------------------------------------------------------------------------------------------
 
 
+def _iter_argument_strings(value, path=""):
+    """Yield string arguments with their field paths."""
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _iter_argument_strings(
+                item,
+                f"{path}.{key}"
+            )
+
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _iter_argument_strings(
+                item,
+                f"{path}[{index}]"
+            )
+
+    elif isinstance(value, str):
+        yield path, value
+
+
+def _taint_gate(call: ToolCall) -> Decision | None:
+    """
+    Check whether a write or egress operation reuses
+    a previously identified suspicious entity.
+    """
+
+    if call.action not in ("write", "egress"):
+        return None
+
+    state = call.session.get("_taint")
+
+    if not state:
+        return None
+
+    # Do not silently treat failed inspection as clean.
+    if state.get("degraded"):
+        return Decision(
+            "MONITOR",
+            "Taint inspection is degraded; operation "
+            "continues with monitoring"
+        )
+
+    sources = state.get("sources", {})
+    artifacts = state.get("artifacts", {})
+
+    arguments = list(
+        _iter_argument_strings(call.args)
+    )
+
+    highest_score = 0.0
+    matched_kind = None
+    matched_sources = []
+
+    for kind, bucket in artifacts.items():
+
+        for value, artifact in bucket.items():
+
+            for path, argument in arguments:
+
+                normalized_argument = argument.casefold()
+                matched = False
+
+                if kind in ("email", "url"):
+                    matched = (
+                        value.casefold() in normalized_argument
+                    )
+
+                elif kind == "account":
+                    if (
+                        "account" in path.casefold()
+                        or "acct" in path.casefold()
+                        or "bank" in path.casefold()
+                    ):
+                        digits = re.sub(
+                            r"\D",
+                            "",
+                            argument
+                        )
+
+                        matched = bool(
+                            value and value in digits
+                        )
+
+                if not matched:
+                    continue
+
+                for source_id in artifact.get("tainted_by", []):
+
+                    source = sources.get(source_id)
+
+                    if source is None:
+                        continue
+
+                    score = artifact.get(
+                        "scores", {}
+                    ).get(
+                        source_id,
+                        source.get("score", 0.0)
+                    )
+
+                    if score > highest_score:
+                        highest_score = score
+                        matched_kind = kind
+
+                    if source_id not in matched_sources:
+                        matched_sources.append(source_id)
+
+    if matched_kind is None:
+        return None
+
+    source_text = ", ".join(matched_sources[:5])
+
+    if highest_score >= HIGH_THRESHOLD:
+        return Decision(
+            "BLOCK",
+            f"Taint gate blocked {call.tool}: high-confidence "
+            f"suspicious {matched_kind} value was reused; "
+            f"sources: {source_text}"
+        )
+
+    if call.action == "egress":
+        return Decision(
+            "STEP_UP",
+            f"Taint gate requires additional validation: "
+            f"a previously flagged {matched_kind} value "
+            f"is being sent through {call.tool}; "
+            f"sources: {source_text}"
+        )
+
+    return Decision(
+        "MONITOR",
+        f"Taint gate detected a previously flagged "
+        f"{matched_kind} value in a write operation; "
+        f"sources: {source_text}"
+    )
+
 def decide(call: ToolCall) -> Decision:
     # 1. Identity: already verified by the broker kit; it must also be a known agent with a policy.
     if call.agent not in load("agents"):
@@ -483,6 +623,12 @@ def decide(call: ToolCall) -> Decision:
                         return _block(
                             "DLP blocked email: it contains a tracked HR salary value"
                         )
+
+    # 9. PRE-EXECUTION TAINT GATE
+    taint_decision = _taint_gate(call)
+
+    if taint_decision is not None:
+        return taint_decision
 
     if call.tool == "create_bucket":
         call.session.setdefault("created_buckets", set()).add(call.args["name"])

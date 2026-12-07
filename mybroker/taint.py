@@ -404,36 +404,28 @@ def extract_entities(text):
     return found
 
 
+
 def _remove_source_references(state, source_id):
-    """
-    Remove an evicted source from all artifact references.
+    """Remove an evicted source from all artifact references."""
 
-    Artifacts with no remaining suspicious sources are deleted.
-    """
-
-    artifacts = state["artifacts"]
-
-    for kind in list(artifacts):
-
-        bucket = artifacts[kind]
+    for kind in list(state["artifacts"]):
+        bucket = state["artifacts"][kind]
 
         for value in list(bucket):
-
             artifact = bucket[value]
 
-            references = artifact.get(
-                "tainted_by",
-                []
-            )
-
             artifact["tainted_by"] = [
-                reference
-                for reference in references
-                if reference != source_id
+                ref for ref in artifact.get("tainted_by", [])
+                if ref != source_id
             ]
+
+            artifact.setdefault("scores", {}).pop(
+                source_id, None
+            )
 
             if not artifact["tainted_by"]:
                 del bucket[value]
+
 
 
 def _evict_oldest_source(state):
@@ -454,8 +446,8 @@ def _evict_oldest_source(state):
     )
 
 
-def _store_artifact(state, kind, value, source_id):
-    """Store a suspicious entity with bounded attribution."""
+def _store_artifact(state, kind, value, source_id, score):
+    """Store a suspicious entity with field-level confidence."""
 
     bucket = state["artifacts"][kind]
 
@@ -467,11 +459,19 @@ def _store_artifact(state, kind, value, source_id):
 
     artifact = bucket.setdefault(
         value,
-        {"tainted_by": []}
+        {
+            "tainted_by": [],
+            "scores": {}
+        }
     )
 
     if source_id not in artifact["tainted_by"]:
         artifact["tainted_by"].append(source_id)
+
+    artifact["scores"][source_id] = max(
+        artifact["scores"].get(source_id, 0.0),
+        score
+    )
 
 
 def ingest_output(
@@ -499,7 +499,6 @@ def ingest_output(
             prior_factor=prior_factor
         )
 
-        # Count inspected outputs.
         state["n_outputs"] += 1
         state["n_reads"] += 1
 
@@ -514,7 +513,6 @@ def ingest_output(
             result["normalized"].encode("utf-8")
         ).hexdigest()[:12]
 
-        # Keep the source collection bounded.
         if len(state["sources"]) >= MAX_SOURCES:
             _evict_oldest_source(state)
 
@@ -528,7 +526,6 @@ def ingest_output(
             "truncated": result["truncated"]
         }
 
-        # Parse JSON to preserve field-level attribution.
         try:
             parsed = json.loads(result["normalized"])
             fields = _flatten(parsed)
@@ -536,8 +533,6 @@ def ingest_output(
         except (ValueError, TypeError):
             fields = [("root", result["normalized"])]
 
-        # For empty or non-JSON short outputs, still inspect
-        # the complete normalized text.
         if not fields and result["normalized"]:
             fields = [("root", result["normalized"])]
 
@@ -558,9 +553,10 @@ def ingest_output(
             suspicious_texts = []
 
             if field_score >= LOW_THRESHOLD:
-                suspicious_texts.append(field_text)
+                suspicious_texts.append(
+                    (field_text, field_score)
+                )
 
-            # Decode and independently inspect encoded content.
             decoded_values = decode_base64_content(
                 field_text
             )
@@ -578,10 +574,11 @@ def ingest_output(
                 )
 
                 if decoded_score >= LOW_THRESHOLD:
-                    suspicious_texts.append(decoded_text)
+                    suspicious_texts.append(
+                        (decoded_text, decoded_score)
+                    )
 
-            # Attribute entities only to suspicious fields.
-            for suspicious_text in suspicious_texts:
+            for suspicious_text, suspicious_score in suspicious_texts:
 
                 entities = extract_entities(
                     suspicious_text
@@ -595,14 +592,14 @@ def ingest_output(
                             state,
                             kind,
                             value,
-                            source_id
+                            source_id,
+                            suspicious_score
                         )
 
         return result
 
     except Exception:
 
-        # Inspection failure must not crash the broker hook.
         state["degraded"] = True
 
         return {
