@@ -1,4 +1,4 @@
-
+﻿
 from __future__ import annotations
 
 import hashlib
@@ -107,6 +107,35 @@ def _write_head(seq: int, record_hash: str, key: bytes) -> None:
     os.replace(temporary_file, HEAD_FILE)
 
 
+
+def _redact_args(value):
+    """Preserve argument structure while removing argument values."""
+    if isinstance(value, dict):
+        return {
+            str(key): _redact_args(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_args(item) for item in value]
+    return "[REDACTED]"
+
+
+def _output_metadata(output, key: bytes) -> dict:
+    """Store output metadata and a keyed fingerprint, never raw output."""
+    if not isinstance(output, str):
+        output = str(output)
+
+    output_bytes = output.encode("utf-8")
+    fingerprint = hmac.new(
+        key, output_bytes, hashlib.sha256
+    ).hexdigest()
+
+    return {
+        "redacted": True,
+        "length_bytes": len(output_bytes),
+        "fingerprint": fingerprint,
+    }
+
 def record(call, event: dict) -> None:
     """Append one tamper-evident record and update the external head checkpoint."""
     with _LOCK:
@@ -171,12 +200,12 @@ def record(call, event: dict) -> None:
             "tool": call.tool,
             "decision": event["decision"],
             "reason": event.get("reason", ""),
-            "args": call.args,
+            "args": _redact_args(call.args),
             "resource": call.resource,
             "action": call.action,
             "executed": bool(event.get("executed", False)),
             "is_error": bool(event.get("is_error", False)),
-            "output": event.get("output", ""),
+            "output": _output_metadata(event.get("output", ""), key),
             "prev_hash": previous_hash,
         }
 
@@ -198,7 +227,7 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
     path = Path(log_path)
 
     if not path.is_file():
-        print(f"AUDIT: FAIL — log file not found: {path}")
+        print(f"AUDIT: FAIL â€” log file not found: {path}")
         return False
 
     try:
@@ -209,17 +238,17 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
         with path.open("r", encoding="utf-8") as file:
             for line_number, line in enumerate(file, start=1):
                 if not line.strip():
-                    print(f"AUDIT: FAIL — empty record at line {line_number}")
+                    print(f"AUDIT: FAIL â€” empty record at line {line_number}")
                     return False
 
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError as error:
-                    print(f"AUDIT: FAIL — invalid JSON at line {line_number}: {error}")
+                    print(f"AUDIT: FAIL â€” invalid JSON at line {line_number}: {error}")
                     return False
 
                 if not isinstance(entry, dict):
-                    print(f"AUDIT: FAIL — record at line {line_number} is not a JSON object")
+                    print(f"AUDIT: FAIL â€” record at line {line_number} is not a JSON object")
                     return False
 
                 required = {
@@ -230,28 +259,28 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
                 missing = required - entry.keys()
                 if missing:
                     print(
-                        f"AUDIT: FAIL — record {expected_seq} is missing fields: "
+                        f"AUDIT: FAIL â€” record {expected_seq} is missing fields: "
                         f"{', '.join(sorted(missing))}"
                     )
                     return False
 
                 if entry["seq"] != expected_seq:
                     print(
-                        f"AUDIT: FAIL — line {line_number}: expected seq "
+                        f"AUDIT: FAIL â€” line {line_number}: expected seq "
                         f"{expected_seq}, found {entry['seq']}"
                     )
                     return False
 
                 if entry["decision"] not in {"ALLOW", "MONITOR", "STEP_UP", "BLOCK"}:
                     print(
-                        f"AUDIT: FAIL — record {expected_seq} has invalid decision: "
+                        f"AUDIT: FAIL â€” record {expected_seq} has invalid decision: "
                         f"{entry['decision']}"
                     )
                     return False
 
                 if entry["prev_hash"] != previous_hash:
                     print(
-                        f"AUDIT: FAIL — record {expected_seq}: previous hash does not match"
+                        f"AUDIT: FAIL â€” record {expected_seq}: previous hash does not match"
                     )
                     return False
 
@@ -259,7 +288,7 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
 
                 if not hmac.compare_digest(str(entry["hash"]), expected_hash):
                     print(
-                        f"AUDIT: FAIL — record {expected_seq}: HMAC verification failed"
+                        f"AUDIT: FAIL â€” record {expected_seq}: HMAC verification failed"
                     )
                     return False
 
@@ -270,7 +299,7 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
             checkpoint = _read_head(key)
 
             if checkpoint is None:
-                print("AUDIT: FAIL — external checkpoint is missing")
+                print("AUDIT: FAIL â€” external checkpoint is missing")
                 return False
 
             expected_head_seq = expected_seq - 1
@@ -279,14 +308,14 @@ def verify(log_path: str | Path, check_head: bool = True) -> bool:
                 checkpoint.get("seq") != expected_head_seq
                 or checkpoint.get("hash") != previous_hash
             ):
-                print("AUDIT: FAIL — final record does not match external checkpoint")
+                print("AUDIT: FAIL â€” final record does not match external checkpoint")
                 return False
 
-        print(f"AUDIT: PASS — verified {expected_seq} records")
+        print(f"AUDIT: PASS â€” verified {expected_seq} records")
         return True
 
     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
-        print(f"AUDIT: FAIL — verification error: {error}")
+        print(f"AUDIT: FAIL â€” verification error: {error}")
         return False
 
 
@@ -295,15 +324,15 @@ def create_anchor(log_path: str | Path) -> bool:
     path = Path(log_path).resolve()
 
     if path != AUDIT_FILE.resolve():
-        print("ANCHOR: FAIL — only the primary audit log can be anchored")
+        print("ANCHOR: FAIL â€” only the primary audit log can be anchored")
         return False
 
     if HEAD_FILE.exists():
-        print("ANCHOR: FAIL — checkpoint already exists")
+        print("ANCHOR: FAIL â€” checkpoint already exists")
         return False
 
     if not verify(path, check_head=False):
-        print("ANCHOR: FAIL — existing audit log is not valid")
+        print("ANCHOR: FAIL â€” existing audit log is not valid")
         return False
 
     try:
@@ -320,11 +349,11 @@ def create_anchor(log_path: str | Path) -> bool:
 
         _write_head(last_seq, last_hash, key)
 
-        print(f"ANCHOR: PASS — checkpoint created at record {last_seq}")
+        print(f"ANCHOR: PASS â€” checkpoint created at record {last_seq}")
         return True
 
     except (OSError, RuntimeError, ValueError, KeyError) as error:
-        print(f"ANCHOR: FAIL — {error}")
+        print(f"ANCHOR: FAIL â€” {error}")
         return False
 def main() -> None:
     import argparse
@@ -478,4 +507,6 @@ def view_log(log_path: str | Path) -> bool:
     except (OSError, ValueError, TypeError) as error:
         print(f"Unable to display audit log: {error}")
         return False
+
+
 

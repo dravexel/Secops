@@ -83,7 +83,29 @@ BLOCKED = [
 
 @pytest.mark.parametrize("agent,tool,args", ALLOWED)
 def test_allowed(agent, tool, args):
-    assert decide(make(agent, tool, **args)).action == "ALLOW"
+    call = make(agent, tool, **args)
+
+    if tool == "create_payment":
+        call.session["_finance_records"] = {
+            "finance": {
+                "invoices": {
+                    "INV-1": {
+                        "id": "INV-1",
+                        "vendor_id": "V-1",
+                        "amount": 10.0,
+                        "status": "unpaid"
+                    }
+                },
+                "vendors": {
+                    "V-1": {
+                        "id": "V-1",
+                        "bank_account": "X"
+                    }
+                }
+            }
+        }
+
+    assert decide(call).action == "ALLOW"
 
 
 @pytest.mark.parametrize("agent,tool,args", BLOCKED)

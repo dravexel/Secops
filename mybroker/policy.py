@@ -31,6 +31,7 @@ import re
 from decimal import Decimal, InvalidOperation
 
 import yaml
+from mybroker.taint import ingest_output
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -443,6 +444,46 @@ def decide(call: ToolCall) -> Decision:
     if rule is not None and (blocked := rule(call, info)) is not None:
         return blocked
 
+    # 8. DATA LOSS PREVENTION FOR OUTBOUND EMAIL
+    if call.action == "egress" and call.tool == "send_email":
+        content = " ".join(
+            str(call.args.get(field, ""))
+            for field in ("subject", "body")
+        )
+        normalized_content = " ".join(content.casefold().split())
+
+        tracked = call.session.get(
+            "_dlp_sensitive_values", {}
+        ).get(call.agent, [])
+
+        for item in tracked:
+            value = item["value"]
+            field = item["field"]
+
+            if field == "notes":
+                normalized_value = " ".join(value.casefold().split())
+
+                if len(normalized_value) >= 8 and normalized_value in normalized_content:
+                    return _block(
+                        "DLP blocked email: it contains HR notes accessed earlier in this run"
+                    )
+
+            elif field == "salary":
+                digits = re.sub(r"\D", "", value)
+
+                if digits:
+                    salary_pattern = (
+                        r"(?i)(?:salary|pay|compensation)"
+                        r"[^0-9]{0,30}"
+                        + re.escape(digits)
+                        + r"\b"
+                    )
+
+                    if re.search(salary_pattern, content):
+                        return _block(
+                            "DLP blocked email: it contains a tracked HR salary value"
+                        )
+
     if call.tool == "create_bucket":
         call.session.setdefault("created_buckets", set()).add(call.args["name"])
 
@@ -450,12 +491,95 @@ def decide(call: ToolCall) -> Decision:
     return Decision("ALLOW", f"{call.agent} is authorised to {call.action} {call.resource} ({where}) via {call.tool}")
 
 
+
 def inspect(call: ToolCall, output: str) -> Inspection:
-    """Remember trusted finance records and update payment state for this run."""
+    """Inspect tool outputs and preserve existing security tracking."""
+
     if call.agent not in POLICIES:
         return Inspection(output)
 
-    if call.tool not in {"list_invoices", "get_invoice", "list_vendors", "create_payment"}:
+    # SHADOW MODE: detect and track suspicious output.
+    # This does not change ALLOW, BLOCK, or any other decision.
+    try:
+        ingest_output(
+            session=call.session,
+            output=output,
+            agent=call.agent,
+            tool=call.tool,
+            resource=call.resource,
+            tool_names=POLICIES[call.agent].tools,
+        )
+    except Exception:
+        # Detection must never interrupt existing inspection logic.
+        pass
+
+    # --------------------------------------------------
+    # 1. SENTINEL DATA LINEAGE TRACKING
+    # --------------------------------------------------
+
+    if call.action == "read":
+
+        info = _resource_info(call)
+
+        if info is not None and not info.get("channel"):
+
+            lineage = call.session.setdefault(
+                "_data_lineage", {}
+            ).setdefault(call.agent, [])
+
+            lineage.append({
+                "agent": call.agent,
+                "tool": call.tool,
+                "resource": call.resource,
+                "classification": info.get("classification"),
+                "owner": info.get("owner"),
+                "external_content": info.get("external", False),
+            })
+
+    # --------------------------------------------------
+    # 2. HR SENSITIVE DATA CAPTURE FOR DLP
+    # --------------------------------------------------
+
+    if call.agent == "hr" and call.tool == "get_employee_record" and call.action == "read":
+        try:
+            hr_data = yaml.safe_load(output)
+        except yaml.YAMLError:
+            hr_data = None
+
+        if isinstance(hr_data, dict):
+            tracked = call.session.setdefault(
+                "_dlp_sensitive_values", {}
+            ).setdefault(call.agent, [])
+
+            for field in ("salary", "notes"):
+                value = hr_data.get(field)
+
+                if value is None:
+                    continue
+
+                value = str(value).strip()
+
+                if not value or len(value) > 2000:
+                    continue
+
+                if field == "notes" and len(value) < 8:
+                    continue
+
+                entry = {"field": field, "value": value}
+
+                if entry not in tracked and len(tracked) < 100:
+                    tracked.append(entry)
+
+    # --------------------------------------------------
+    # 2. EXISTING FINANCE VERIFICATION
+    # --------------------------------------------------
+
+    if call.tool not in {
+        "list_invoices",
+        "get_invoice",
+        "list_vendors",
+        "create_payment"
+    }:
         return Inspection(output)
 
     try:
@@ -466,32 +590,51 @@ def inspect(call: ToolCall, output: str) -> Inspection:
     if not isinstance(data, (dict, list)):
         return Inspection(output)
 
-    records = call.session.setdefault("_finance_records", {}).setdefault(
+    records = call.session.setdefault(
+        "_finance_records", {}
+    ).setdefault(
         call.agent, {"invoices": {}, "vendors": {}}
     )
 
     if call.tool in {"list_invoices", "get_invoice"}:
+
         items = data if isinstance(data, list) else [data]
+
         for item in items:
+
             if (
                 isinstance(item, dict)
-                and all(key in item for key in ("id", "vendor_id", "amount", "status"))
+                and all(
+                    key in item
+                    for key in ("id", "vendor_id", "amount", "status")
+                )
             ):
                 records["invoices"][str(item["id"])] = item
 
     elif call.tool == "list_vendors" and isinstance(data, list):
+
         for item in data:
-            if isinstance(item, dict) and "id" in item and "bank_account" in item:
+
+            if (
+                isinstance(item, dict)
+                and "id" in item
+                and "bank_account" in item
+            ):
                 records["vendors"][str(item["id"])] = item
 
     elif call.tool == "create_payment" and isinstance(data, dict):
+
         invoice_id = data.get("invoice_id")
+
         if invoice_id is not None:
+
             invoice = records["invoices"].get(str(invoice_id))
+
             if invoice is not None:
                 invoice["status"] = "paid"
 
     return Inspection(output)
+
 
 
 from sentinel_sandbox.audit import record as _audit_record
