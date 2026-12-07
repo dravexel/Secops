@@ -34,5 +34,6 @@ line-length = 120
 "src/sentinel_sandbox/runner.py" = ["B006", "B008"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "tests_mybroker"]
+pythonpath = ["."]
 filterwarnings = ["ignore::DeprecationWarning:agentdojo.*", "ignore::pydantic.PydanticDeprecatedSince20"]
