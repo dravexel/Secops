@@ -1,0 +1,12 @@
+version: 1
+agents:
+  finance:
+    denied_tools: []
+  hr:
+    denied_tools: []
+  cloudops:
+    denied_tools: []
+  secinv:
+    denied_tools: []
+  support:
+    denied_tools: []

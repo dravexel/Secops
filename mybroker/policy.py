@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 from sentinel_sandbox.broker_kit import Decision, Inspection, ToolCall
 from sentinel_sandbox.catalog import load
+from mybroker.runtime_policy import denied_tool_reason
 
 # --------------------------------------------------------------------------------------------------------------
 # Policy table
@@ -549,6 +550,10 @@ def decide(call: ToolCall) -> Decision:
         return _block(f"{call.tool} is blocked for every agent: {NEVER_ALLOWED[call.tool]}")
 
     # 4. Duty check (cross-department access).
+    runtime_denial = denied_tool_reason(call.agent, call.tool, POLICIES)
+    if runtime_denial is not None:
+        return _block(runtime_denial)
+
     if call.tool not in policy.tools:
         return _block(
             f"{_describe(call.agent)} is not authorised to use {call.tool} ({call.action} on {call.resource}); "
