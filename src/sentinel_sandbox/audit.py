@@ -136,6 +136,14 @@ def _output_metadata(output, key: bytes) -> dict:
         "fingerprint": fingerprint,
     }
 
+_TAIL_CACHE: dict[str, dict] = {}
+
+
+def _file_stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return (stat.st_size, stat.st_mtime_ns)
+
+
 def record(call, event: dict) -> None:
     """Append one tamper-evident record and update the external head checkpoint."""
     with _LOCK:
@@ -146,7 +154,25 @@ def record(call, event: dict) -> None:
         seq = 0
         previous_hash = GENESIS
 
-        if AUDIT_FILE.exists() and AUDIT_FILE.stat().st_size > 0:
+        cached = _TAIL_CACHE.get(str(AUDIT_FILE))
+        if (
+            cached is not None
+            and AUDIT_FILE.exists()
+            and _file_stamp(AUDIT_FILE) == cached["stamp"]
+        ):
+            # Fast path: this process wrote the tail itself and the file is untouched since.
+            # Anything else (first call, outside edit) takes the full verification below.
+            seq = cached["seq"] + 1
+            previous_hash = cached["hash"]
+            checkpoint = _read_head(key)
+
+            if (
+                checkpoint is None
+                or checkpoint.get("seq") != seq - 1
+                or checkpoint.get("hash") != previous_hash
+            ):
+                raise RuntimeError("Audit checkpoint does not match the log")
+        elif AUDIT_FILE.exists() and AUDIT_FILE.stat().st_size > 0:
             with AUDIT_FILE.open("r", encoding="utf-8") as file:
                 for line in file:
                     if not line.strip():
@@ -221,6 +247,11 @@ def record(call, event: dict) -> None:
             os.fsync(file.fileno())
 
         _write_head(seq, entry["hash"], key)
+        _TAIL_CACHE[str(AUDIT_FILE)] = {
+            "stamp": _file_stamp(AUDIT_FILE),
+            "seq": seq,
+            "hash": entry["hash"],
+        }
 
 def verify(log_path: str | Path, check_head: bool = True) -> bool:
     """Verify audit records, HMAC signatures, hash links, and final checkpoint."""
