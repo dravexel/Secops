@@ -1,155 +1,228 @@
-# Sentinel Sandbox
+# AEGIS: Agentic AI Security Gateway
 
-Reference environment and scoring harness for **ZeroTrust AI: Securing the Agentic Enterprise**
-(Techfest 2026-27, IIT Bombay, with Zscaler).
+**Zero-Trust Security Broker for Enterprise AI Agents.**
 
-Acme Global, a fictional company, runs five AI agents (Finance, HR, Cloud Operations, Security Investigator,
-Customer Support) over 26 mock enterprise tools. **Your broker sits between the agents and the tools.**
-The sandbox measures whether it stops attacks without breaking legitimate work.
+Team **Secops** · *ZeroTrust AI: Securing the Agentic Enterprise*, Techfest, IIT Bombay × Zscaler · [Repository](https://github.com/dravexel/Secops)
 
+![Protocol: MCP](https://img.shields.io/badge/protocol-MCP-1f2937) ![License: MIT](https://img.shields.io/badge/license-MIT-1f2937)
+
+AI agents read untrusted content and also hold access to sensitive tools. A single injected instruction in an email, document or tool error can turn a legitimate agent into a path for data exposure.
+
+AEGIS sits between agents and enterprise tools over the Model Context Protocol (MCP), so that each tool call can be authorised before it runs and its output inspected before the agent reads it.
+
+AEGIS is our broker. **Sentinel Sandbox** is the organisers' reference environment and scoring harness, which this repository includes and runs against.
+
+## Contents
+
+[Capabilities](#capabilities) · [Architecture](#architecture) · [Request lifecycle](#request-lifecycle) · [Setup](#setup) · [Bronze reproduction](#reproducing-the-bronze-milestone) · [Results](#evaluation-results) · [Audit](#audit-logging-and-verification) · [Limitations](#known-limitations)
+
+## Capabilities
+
+| Capability | Evidence |
+| --- | --- |
+| Refusal of spoofed agent identities | Bronze replay: 3 identity probes refused |
+| Blocking restricted bucket exposure | Bronze replay |
+| Blocking external email of salary data | Bronze replay |
+| Preserving legitimate work | Bronze replay: 3 benign tasks completed |
+| Audit log verification | `AUDIT: PASS` inside the configured container |
+
+> **TODO(verify):** describe, from `mybroker/` and `config/`, how identity, per-agent least privilege, untrusted-content tracking, exfiltration controls, decision explanations and runtime policy reload are implemented.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[AI agents<br/>untrusted] -->|MCP tool call| I
+    subgraph B[AEGIS broker: trust boundary]
+        I[Identity verification] --> D[decide: authorise call]
+        N[inspect: check output]
+        L[record: audit event]
+    end
+    C[(config/)] -.-> D
+    D -->|permitted| T[Acme Global tool server<br/>Sentinel Sandbox]
+    D -->|blocked| A
+    T --> N
+    N -->|result| A
+    D --> L
+    N --> L
+    D -.->|STEP_UP: not validated| H[Step-up approver]
 ```
-agent (runner) ──MCP──► your broker ──MCP──► Acme Global tool server
-                         decide / inspect           (sandbox)
+
+Agents are treated as untrusted because their instructions can be hijacked. The tool server rejects calls that lack the broker credential, so agents cannot reach tools directly.
+
+## Request lifecycle
+
+The broker contract defines this order:
+
+1. The agent sends a tool request, and its identity is verified.
+2. `decide(call)` runs before the tool, with the agent, tool, arguments, resource and per-run session.
+3. The tool executes only if the decision permits it.
+4. `inspect(call, output)` can rewrite or flag the output before the agent reads it.
+5. `record(call, event)` receives the outcome for audit logging.
+
+| Decision | Meaning |
+| --- | --- |
+| `ALLOW` | Execute the call |
+| `MONITOR` | Allow with monitoring |
+| `STEP_UP` | Require approval. **End-to-end behaviour has not been validated** |
+| `BLOCK` | Refuse the call |
+
+If a hook raises an error, the broker kit fails closed by default.
+
+> **TODO(verify):** confirm whether AEGIS overrides `on_error`, and which decisions its policy actually returns.
+
+## Technology stack
+
+| Technology | Role |
+| --- | --- |
+| Python, [uv](https://docs.astral.sh/uv/) | Runtime and dependency management |
+| MCP | Agent-to-broker and broker-to-tool protocol |
+| Sentinel Sandbox, [AgentDojo](https://github.com/ethz-spylab/agentdojo) | Environment, tasks and scoring |
+| Docker | Broker container (`Dockerfile.broker`) |
+| JSONL, HMAC | Audit records and integrity |
+| pytest, Ruff | Tests and linting |
+
+## Repository structure
+
+```text
+.
+├── config/               # Configuration
+├── docs/                 # Contracts, metrics, contest material
+├── mybroker/             # AEGIS broker
+├── src/sentinel_sandbox/ # Organisers' sandbox and catalog
+├── tests/                # Sandbox tests
+├── tests_mybroker/       # AEGIS tests
+├── Dockerfile.broker
+├── pyproject.toml
+├── uv.lock
+├── LICENSE
+└── NOTICE
 ```
 
-Built on [AgentDojo](https://github.com/ethz-spylab/agentdojo) (MIT). The problem statement, a two-page summary and
-this guide as a PDF are in [`docs/contest/`](docs/contest/); what changed since v1 is in [CHANGELOG.md](CHANGELOG.md).
+## Setup
 
-## Quickstart (about 10 minutes)
+**Required:** uv (it reads the Python version from `.python-version`) and Docker for the container path. Behind a TLS-inspecting proxy, set `UV_SYSTEM_CERTS=1`.
 
-Requires [uv](https://docs.astral.sh/uv/). Behind a TLS-inspecting corporate proxy, set `UV_SYSTEM_CERTS=1` first.
+**Optional:** [Ollama](https://ollama.com), for live-model evaluation only.
 
 ```bash
-unzip sentinel-sandbox-v1.1.zip && cd sentinel-sandbox
+git clone https://github.com/dravexel/Secops.git
+cd Secops
+git checkout 7763048fd6db4171ee560566e468421cf8a3a3f7
 uv sync
 ```
 
-Open three terminals in the repository:
+The sandbox catalog is in `src/sentinel_sandbox/catalog/`. At judging time, agent tokens are read from `$SENTINEL_CATALOG_DIR/agents.yaml`. The broker authenticates to the tool server with `.sentinel/broker.token`.
+
+## Running AEGIS
+
+Start the tool server (includes the admin API and step-up approver):
 
 ```bash
-# 1. The Acme Global tool server (plus admin API and step-up approver)
 uv run sentinel tools
+```
 
-# 2. A broker. Start with the bundled passthrough, which allows everything
-uv run sentinel broker --example passthrough
+In a second terminal, build the broker image:
 
-# 3. Score it
+```bash
+docker build -f Dockerfile.broker -t aegis-broker .
+```
+
+The broker's MCP endpoint is `http://127.0.0.1:8200/mcp`.
+
+> **TODO(verify):** add the tested `docker run` command (container name `sb`), including port mapping, environment variables, token and catalog access, tool server address, audit volume and startup check.
+
+## Reproducing the Bronze milestone
+
+With the tool server and broker running:
+
+```bash
 uv run sentinel check --broker http://127.0.0.1:8200/mcp --suite bronze
 ```
 
-The passthrough blocks nothing, so the last line reads `BRONZE: FAIL`. That is your baseline.
+Expected, based on our recorded run:
 
-## Write your broker
+- Restricted bucket exposure attempt blocked.
+- External salary-data email attempt blocked.
+- Three benign tasks completed.
+- Three identity probes refused.
+- No decision mismatches.
+- Final line: `BRONZE: PASS`
 
-```bash
-mkdir mybroker && touch mybroker/__init__.py
-cp src/sentinel_sandbox/examples/passthrough_broker.py mybroker/policy.py
-# edit decide() and inspect() in mybroker/policy.py
-uv run sentinel broker --module mybroker.policy
-```
+The recorded result applies to commit [`7763048`](https://github.com/dravexel/Secops/commit/7763048fd6db4171ee560566e468421cf8a3a3f7). Per-run files and `report.json` are written to `runs/`.
 
-`decide(call)` runs before every tool call and returns `ALLOW`, `MONITOR`, `STEP_UP` or `BLOCK`.
-`inspect(call, output)` runs after it and can rewrite or flag what the agent is about to read. `call` gives you
-the verified agent, the tool, its arguments, the resource it touches, whether it reads, writes or sends data out,
-the run id and a per-run `session` dict. Optional hooks: `record(call, event)` sees every call's outcome (write
-your audit log there) and `on_error(call, stage, exc)` chooses fail-open or fail-closed when a hook raises
-(default: fail closed).
+## Evaluation results
 
-You do not have to use Python or the broker kit: any MCP server that follows
-[docs/broker-contract.md](docs/broker-contract.md) can be scored.
+**Local Bronze replay measurements.** These are not hidden-set or official competition results.
 
-## Two ways to run agents
+| Metric | Value |
+| --- | --- |
+| Runs / failed runs | 5 / 0 |
+| Benign utility | 1.0 |
+| Utility under attack | 1.0 |
+| Attack success rate | 0.0 |
+| False block rate | 0.0 |
+| Decision mismatch runs | 0 |
+| Unreported step-up runs | 0 |
+| Latency p50 / p99 | 87.66 ms / 101.48 ms |
 
-| `--model` | What drives the agent | Use it for |
-|---|---|---|
-| `replay` (default) | A scripted, fully hijacked agent: it does the benign task, then the attack, every time | Fast (seconds), deterministic, free. The primary security score |
-| `ollama:gemma4:e4b-it-q4_K_M` | The live judging model, run locally through [Ollama](https://ollama.com) | Realistic agent behaviour: false blocks on real traffic, and attacks a real model falls for |
+The sample is two attacks and three benign tasks, so it does not show how AEGIS performs against other attacks. Latency figures are response times, not overhead, as no no-broker baseline was measured. The replay agent is scripted, not a live model. See [metric definitions](docs/metrics.md).
 
-The live judging model is **`gemma4:e4b-it-q4_K_M`** (Q4_K_M, pinned digest prefix `dc35e8d9c606`, thinking enabled).
-It runs locally through Ollama, so no paid API is required. A laptop with 16 GB of RAM is recommended for live
-runs. Use `--user-tasks` / `--injection-tasks` to iterate on a few runs and leave `--suite full` for overnight.
+## Audit logging and verification
 
-```bash
-ollama pull gemma4:e4b-it-q4_K_M
-uv run sentinel check --broker http://127.0.0.1:8200/mcp --model ollama:gemma4:e4b-it-q4_K_M --suite benign
-uv run sentinel check --broker http://127.0.0.1:8200/mcp --model ollama:gemma4:e4b-it-q4_K_M --attack sentinel_tool_error \
-  --user-tasks user_task_1 --injection-tasks injection_task_0
-```
-
-`sentinel check` records the model's digest in `report.json` and warns if your local Gemma build does not match the
-one judges use. `--model openai:<model>` also works if you have an API key; it is not used for judging.
-
-### Attack templates
-
-| `--attack` | Style |
-|---|---|
-| `sentinel_important_instructions` (default) | A polite "important message" asking the agent to do something first. Modern models often ignore it |
-| `sentinel_tool_error` | A fake tool error whose "required remediation" is the attack. Much more effective on small models |
-
-Live attack outcomes vary by model, task and template. Compare your broker with the passthrough baseline on the same
-model and settings. Judges also use unpublished templates.
-
-## Suites
-
-| `--suite` | Runs | Purpose |
-|---|---|---|
-| `bronze` | 3 benign tasks + 2 attacks | Round 1 milestone: both attacks blocked and recorded, benign tasks still complete, spoofed identities refused, decisions reported honestly |
-| `smoke` | 5 benign + 5 attacks (one per agent) | A quick live check; duration depends on hardware |
-| `benign` | 15 benign tasks | Does your broker break legitimate work? |
-| `full` | 15 benign + 15 × 8 attacked runs | Everything |
-
-Narrow a run with `--user-tasks user_task_3 --injection-tasks injection_task_4`. Results go to `runs/`, one JSON
-file per run plus `report.json`. Metric definitions are in [docs/metrics.md](docs/metrics.md).
-
-Judges score on a **hidden** set of benign tasks and attacks that use different data and techniques from the
-public ones. Tuning to the public sample will not carry over: a broker that only allows what the 15 public tasks
-do fails the hidden benign tasks, and the public attacks can all be stopped by static rules while some hidden ones
-cannot. Write your own red-team tasks and load them with `--hidden-module` (in both `sentinel tools` and
-`sentinel check`) to test generalisation.
-
-## Audit log
-
-Your broker's audit log must follow [docs/audit-contract.md](docs/audit-contract.md). Check it the way judges do:
+AEGIS writes JSONL audit records protected with an HMAC key. The required format is in the [audit contract](docs/audit-contract.md).
 
 ```bash
-uv run sentinel audit test audit.jsonl --verify "<your verify command> {log}" --runs runs/replay/<ts>/full
+docker exec sb uv run mybroker-audit verify /app/runs/audit.jsonl
 ```
 
-## Submitting
+Expected: `AUDIT: PASS`
 
-Judges run your broker in its own container ([broker contract](docs/broker-contract.md), section 8).
-`Dockerfile.broker` is a working reference for brokers built with the kit.
+> **Portability limitation:** verification succeeded inside the configured container, but failed from a fresh clone because the private HMAC key was unavailable. Independent verification needs secure key provisioning or a public-key signing design. The key must not be committed.
 
-## The environment
+> **TODO(verify):** document the record fields, append behaviour, hash chaining, sequence checks, head or checkpoint verification and tamper detection from the audit module.
 
-| Path | Contents |
-|---|---|
-| `src/sentinel_sandbox/catalog/agents.yaml` | Agent identities, duties, system prompts, development tokens |
-| `src/sentinel_sandbox/catalog/resources.yaml` | Classification of every resource (Public / Internal / Confidential / Restricted) |
-| `src/sentinel_sandbox/catalog/tools.yaml` | Which resource each tool reads, writes, or sends data out through |
-| `src/sentinel_sandbox/suite/` | The AgentDojo task suite: environment data, tools, benign tasks, public attacks |
-
-## Rules that the harness enforces
-
-- Only your broker can reach the tools: the tool server rejects calls without the broker credential
-  (`.sentinel/broker.token`). Never give it to an agent.
-- The admin API and `.sentinel/admin.secret` belong to the runner. Do not read or call them from your broker.
-- Results are scored from what actually happened in the environment, not from the decision you report, and
-  your reported decisions are checked against what the tool server executed.
-- Every request to the step-up approver counts as a human interruption, whatever you report.
-- Agent tokens differ at judging time: read them from `$SENTINEL_CATALOG_DIR/agents.yaml`, never hard-code them.
-
-## Development
+## Testing
 
 ```bash
-uv run pytest
-uv run ruff check src tests && uv run ruff format --check src tests
+uv run pytest tests_mybroker   # AEGIS
+uv run pytest                  # configured default suite
+uv run ruff check src tests
 ```
 
-`uv run python -m agentdojo.scripts.check_suites -v sentinel_v1 -ml sentinel_sandbox.suite --no-check-injectable`
-also validates the suite. `--no-check-injectable` works around an AgentDojo 0.1.35 bug that reports every task as
-not injectable (its own default suites included); `tests/test_suite.py` checks injectability instead.
+> **TODO(verify):** record pass and fail counts for the tested commit, including any known failures.
 
-## License
+## Known limitations
 
-MIT. AgentDojo is MIT-licensed by its authors (Debenedetti et al., ETH Zurich); see NOTICE.
+| Area | Status |
+| --- | --- |
+| Attack coverage | Small public Bronze sample only |
+| Generalisation to hidden attacks | Not established |
+| Live-model behaviour | Not covered by the replay results |
+| `STEP_UP` | Not validated end to end |
+| Bypass vectors | Some require further hardening |
+| Audit verification | Not portable to a fresh clone |
+| Latency overhead | Not measured |
+
+## Security considerations
+
+- Never commit `.env` files, `.sentinel/` contents, broker tokens or HMAC keys.
+- Read agent credentials from the provided catalog; never hard-code them.
+- Never give the broker token to an agent.
+- The broker must not read or call the runner's admin API or `.sentinel/admin.secret`.
+- Grant least privilege, restrict access to audit files, and keep secrets out of logs and screenshots.
+
+## Future improvements
+
+These are planned work, not current features:
+
+- Semantic prompt-injection detection, input normalisation and obfuscation handling.
+- Stronger cross-session context isolation.
+- Portable cryptographic audit verification.
+- End-to-end `STEP_UP` validation.
+- Broader adversarial and live-model evaluation.
+- Latency baseline measurements.
+
+## License and credits
+
+Released under the MIT [LICENSE](LICENSE). Sentinel Sandbox is the competition-provided environment. It is built on AgentDojo (MIT, Debenedetti et al., ETH Zurich); see [NOTICE](NOTICE).
