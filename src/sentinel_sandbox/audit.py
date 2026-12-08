@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 import secrets
 import threading
 from datetime import datetime, timezone
@@ -104,7 +105,16 @@ def _write_head(seq: int, record_hash: str, key: bytes) -> None:
         file.flush()
         os.fsync(file.fileno())
 
-    os.replace(temporary_file, HEAD_FILE)
+    # Windows refuses os.replace while any other handle (antivirus, indexer, a reader) has the
+    # checkpoint open. Retry briefly instead of leaving the log one record ahead of its checkpoint.
+    for attempt in range(40):
+        try:
+            os.replace(temporary_file, HEAD_FILE)
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.005 * (attempt + 1) if attempt < 10 else 0.05)
 
 
 
